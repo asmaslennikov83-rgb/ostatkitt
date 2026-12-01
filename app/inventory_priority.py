@@ -59,6 +59,8 @@ def spread_floors(plans: dict) -> dict:
 def dynamic_minimum(quantity: int, warehouse_count: int) -> int:
     if warehouse_count <= 0:
         return 1
+    if 2 * warehouse_count <= quantity < 5 * warehouse_count:
+        return 2
     return min(5, max(1, (quantity // warehouse_count + 1) // 2))
 
 

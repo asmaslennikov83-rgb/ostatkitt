@@ -36,6 +36,7 @@ BTN_VERSION = f"Версия сборки: v{APP_VERSION}"
 pending_runs: dict[int, dict] = {}
 user_modes: dict[int, str] = {}
 zero_selections: dict[int, dict] = {}
+auto_upload_lock = asyncio.Lock()
 
 
 def main_menu() -> ReplyKeyboardMarkup:
@@ -433,6 +434,7 @@ async def document_handler(message: Message, bot: Bot):
                         "\n".join(f"• {x}" for x in chunk)
                     )
 
+            result['auto_action_id'] = uuid.uuid4().hex
             pending_runs[message.from_user.id] = result
             user_modes.pop(message.from_user.id, None)
             await message.answer(
@@ -440,6 +442,8 @@ async def document_handler(message: Message, bot: Bot):
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(text="📦 Получить общий архив", callback_data="dist:download")],
                     [InlineKeyboardButton(text="🚀 Загрузить на WB", callback_data="dist:upload")],
+                    [InlineKeyboardButton(text="⚡ Загрузить автоматически — оба кабинета",
+                                          callback_data=f"dist:auto:{result['auto_action_id']}")],
                     [InlineKeyboardButton(text="📦 Скачать архив и загрузить", callback_data="dist:both")],
                     [InlineKeyboardButton(text="Отмена", callback_data="dist:cancel")],
                 ]),
@@ -470,6 +474,33 @@ async def distribution_action(query: CallbackQuery):
     result = pending_runs.get(user_id)
     if not result:
         await query.message.answer("Результат распределения не найден. Загрузите Excel заново.")
+        return
+    if action.startswith('auto:'):
+        if not is_admin(user_id):
+            await query.message.answer("⛔ Автоматическая загрузка доступна только администратору.")
+            return
+        if action.split(':', 1)[1] != result.get('auto_action_id') or result.get('auto_started'):
+            await query.message.answer("Эта кнопка устарела или уже использована. Сначала проверьте историю операций.")
+            return
+        if auto_upload_lock.locked() or stock_manager.lock.locked():
+            await query.message.answer("Уже выполняется операция с WB. Дождитесь её завершения.")
+            return
+        async with auto_upload_lock:
+            result['auto_started'] = True
+            status = await query.message.answer(
+                "⏳ Автоматическая загрузка в оба кабинета: сравниваю остатки, сохраняю резервную копию и проверяю запись…")
+            try:
+                cabinets = {cabinet.key for cabinet in settings.cabinets}
+                if cabinets != {'cabinet_1', 'cabinet_2'}:
+                    raise StockOperationError('Для автоматической загрузки должны быть настроены оба кабинета')
+                preview = await stock_manager.preview('distribution', user_id, cabinets, files=result['files'])
+                if preview.get('conflicts'):
+                    raise StockOperationError('Обнаружены конфликты. Используйте ручную загрузку для проверки.')
+            except Exception as exc:
+                logger.exception('Automatic upload preparation failed')
+                await status.edit_text(f"❌ Автоматическая загрузка остановлена до записи: {exc}")
+                return
+            await execute_stock_upload(query, preview['id'], status)
         return
     if action in {"download", "both"}:
         try:
@@ -722,6 +753,11 @@ async def stock_execute(query: CallbackQuery):
     ident = query.data.split(":")[-1]
     await query.answer()
     status = await query.message.answer("⏳ Обновляю остатки WB и проверяю результат. При задержке WB повторяю только чтение остатков…")
+    await execute_stock_upload(query, ident, status)
+
+
+async def execute_stock_upload(query: CallbackQuery, ident: str, status):
+    user_id = query.from_user.id if query.from_user else 0
     try:
         record = await stock_manager.execute(ident, user_id)
         text = (f"{'✅' if record['status'] == 'verified' else '⚠️'} Операция: {record['status']}\n"
