@@ -24,7 +24,7 @@ def freeze_file(source: Path, directory: Path, name: str) -> Path:
 def calculation_metadata(settings, started_at: str) -> dict:
     source_dir = Path(__file__).resolve().parent
     modules = ('version.py', 'distributor.py', 'service.py', 'models.py', 'kits.py',
-               'split_kits.py', 'excel_io.py', 'exclusions.py', 'wb_api.py', 'diagnostics.py', 'inventory_priority.py')
+               'split_kits.py', 'excel_io.py', 'exclusions.py', 'wb_api.py', 'diagnostics.py', 'inventory_priority.py', 'api_limits.py')
     return {
         'bot_version': APP_VERSION, 'report_schema_version': REPORT_SCHEMA_VERSION,
         'started_at_utc': started_at, 'finished_at_utc': datetime.now(timezone.utc).isoformat(),

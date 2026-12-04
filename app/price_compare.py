@@ -102,6 +102,8 @@ async def _load_fbo_stocks(client: WBClient) -> dict[int, int]:
             "POST", f"{ANALYTICS_BASE}/api/analytics/v1/stocks-report/wb-warehouses",
             json={"nmIds": [], "chrtIds": [], "limit": limit, "offset": offset},
         )
+        if response is None:
+            break
         items = ((response or {}).get("data") or {}).get("items")
         if not isinstance(items, list):
             raise WBApiError(f"{client.cabinet.name}: неожиданный формат остатков FBO")

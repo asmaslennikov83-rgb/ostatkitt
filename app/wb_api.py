@@ -7,7 +7,8 @@ from typing import Iterable
 
 import aiohttp
 
-from .config import CabinetConfig
+from .config import CabinetConfig, _seller_id_from_token
+from .api_limits import request_pacer, retry_delay
 from .models import ProductVariant, Warehouse
 
 MARKETPLACE_BASE = "https://marketplace-api.wildberries.ru"
@@ -26,12 +27,17 @@ class WBClient:
 
     async def _request(self, method: str, url: str, **kwargs):
         last_error: Exception | None = None
+        identity = self.cabinet.seller_id or _seller_id_from_token(self.cabinet.token) or self.cabinet.key
+        pacer, interval = request_pacer(identity, url)
         attempts = 1 if method in {'PUT', 'DELETE'} else 4
         for attempt in range(attempts):
+            await pacer.wait(interval)
             try:
                 async with self.session.request(method, url, headers=self.headers, timeout=60, **kwargs) as resp:
                     if resp.status in (429, 500, 502, 503, 504):
                         body = await resp.text()
+                        if resp.status == 429:
+                            pacer.defer(retry_delay(getattr(resp, 'headers', {}), interval))
                         if attempt == attempts - 1:
                             raise WBApiError(f"{self.cabinet.name}: WB API {resp.status}: {body[:500]}")
                         await asyncio.sleep(1.5 * (attempt + 1))
