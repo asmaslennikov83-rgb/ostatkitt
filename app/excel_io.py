@@ -25,19 +25,13 @@ def _iter_input_rows(path: Path):
             rows = list(wb.active.iter_rows(values_only=True))
         finally:
             wb.close()
-        if rows:
-            yield [_norm(value) for value in rows[0]]
-            for row in rows[1:]:
-                yield list(row)
+        yield from rows
         return
     if suffix == ".xls":
         import xlrd
         wb = xlrd.open_workbook(path)
         ws = wb.sheet_by_index(0)
-        if ws.nrows == 0:
-            return
-        yield [_norm(ws.cell_value(0, col)) for col in range(ws.ncols)]
-        for row in range(1, ws.nrows):
+        for row in range(ws.nrows):
             yield [ws.cell_value(row, col) for col in range(ws.ncols)]
         return
     raise ValueError("Поддерживаются только файлы .xlsx и .xls")
@@ -45,18 +39,22 @@ def _iter_input_rows(path: Path):
 
 def read_input_with_controls(path: Path) -> tuple[dict[str, int], set[str], set[str]]:
     rows = iter(_iter_input_rows(path))
-    try:
-        headers = next(rows)
-    except StopIteration:
-        raise ValueError("Файл пустой")
-
-    barcode_col = next((i for i, h in enumerate(headers) if h in BARCODE_HEADERS), None)
-    qty_col = next((i for i, h in enumerate(headers) if h in QTY_HEADERS), None)
-    if barcode_col is None or qty_col is None:
-        raise ValueError(
-            "В файле должны быть две колонки: «Код» и «Доступно» "
-            "(также поддерживаются старые «Баркод» и «Количество»)"
-        )
+    row_no = 0
+    for row_no, row in enumerate(rows, 1):
+        headers = [_norm(value) for value in row]
+        report = {"код", "наименование", "остаток"} <= set(headers)
+        if report:
+            barcode_col, qty_col = headers.index("код"), headers.index("остаток")
+            break
+        if row_no == 1:
+            barcode_col = next((i for i, h in enumerate(headers) if h in BARCODE_HEADERS), None)
+            qty_col = next((i for i, h in enumerate(headers) if h in QTY_HEADERS), None)
+            if barcode_col is not None and qty_col is not None:
+                break
+    else:
+        if not row_no:
+            raise ValueError("Файл пустой")
+        raise ValueError("Не найдены колонки кода и количества или заголовок отчёта «Код», «Наименование», «Остаток»")
 
     result: dict[str, int] = {}
     excluded: set[str] = set()
@@ -70,6 +68,13 @@ def read_input_with_controls(path: Path) -> tuple[dict[str, int], set[str], set[
         if barcode.endswith(".0") and barcode[:-2].isdigit():
             barcode = barcode[:-2]
         if not barcode:
+            continue
+        # В отчёте названия групп занимают только колонку кода.
+        # Числовой ШК с пустым остатком по-прежнему означает ноль.
+        if report and not barcode.isdigit() and all(
+            i == barcode_col or value is None or str(value).strip() == ""
+            for i, value in enumerate(values)
+        ):
             continue
         if str(qty_raw or "").strip() == "!":
             excluded.add(barcode)
