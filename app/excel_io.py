@@ -42,19 +42,22 @@ def read_input_with_controls(path: Path) -> tuple[dict[str, int], set[str], set[
     row_no = 0
     for row_no, row in enumerate(rows, 1):
         headers = [_norm(value) for value in row]
-        report = {"код", "наименование", "остаток"} <= set(headers)
+        report = ("код" in headers and "наименование" in headers
+                  and ("доступно" in headers or "остаток" in headers))
         if report:
-            barcode_col, qty_col = headers.index("код"), headers.index("остаток")
+            barcode_col = headers.index("код")
+            qty_col = headers.index("доступно" if "доступно" in headers else "остаток")
             break
         if row_no == 1:
             barcode_col = next((i for i, h in enumerate(headers) if h in BARCODE_HEADERS), None)
-            qty_col = next((i for i, h in enumerate(headers) if h in QTY_HEADERS), None)
+            qty_col = (headers.index("доступно") if "доступно" in headers else
+                       next((i for i, h in enumerate(headers) if h in QTY_HEADERS), None))
             if barcode_col is not None and qty_col is not None:
                 break
     else:
         if not row_no:
             raise ValueError("Файл пустой")
-        raise ValueError("Не найдены колонки кода и количества или заголовок отчёта «Код», «Наименование», «Остаток»")
+        raise ValueError("Не найдены колонки кода и количества. Для отчёта нужны «Код», «Наименование» и «Доступно» или «Остаток».")
 
     result: dict[str, int] = {}
     excluded: set[str] = set()
