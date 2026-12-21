@@ -341,10 +341,10 @@ async def document_handler(message: Message, bot: Bot):
         await message.answer("Нужен файл Excel в формате .xlsx или .xls", reply_markup=main_menu())
         return
 
-    mode = user_modes.get(message.from_user.id)
+    mode = user_modes.get(message.from_user.id, "distribution")
     if mode not in {"distribution", "kits", "exclusions"}:
         await message.answer(
-            "Сначала выберите в главном меню, что именно вы хотите загрузить.",
+            "Завершите или отмените текущее действие перед отправкой файла.",
             reply_markup=main_menu(),
         )
         return
@@ -392,6 +392,7 @@ async def document_handler(message: Message, bot: Bot):
             await status.edit_text(f"❌ Не удалось сохранить шаблон комплектов:\n{exc}")
         return
 
+    pending_runs.pop(message.from_user.id, None)
     status = await message.answer("⏳ Получил остатки. Проверяю WB, комплекты и распределяю товар…")
     try:
         with tempfile.TemporaryDirectory(prefix="wb_fbs_") as tmp:
@@ -766,6 +767,19 @@ async def execute_stock_upload(query: CallbackQuery, ident: str, status):
                 "Резервная копия и журнал сохранены в data/stock_operations/records.")
         await status.edit_text(text)
         verification = record.get('verification_summary', {})
+        skipped = verification.get('conflict', 0)
+        if skipped:
+            examples = []
+            for key, rows in record['stock_conflicts'].items():
+                for chrt, item in rows.items():
+                    if len(examples) >= 5:
+                        break
+                    sku = item['sku'] or f'chrtID {chrt}'
+                    examples.append(f"{record['labels'][key]} · {sku} — было {item['before']}, сейчас {item['observed']}, план {item['target']}")
+            await query.message.answer(
+                f"⚠️ Пропущено позиций из-за изменения остатков WB: {skipped}. "
+                "Бот их не перезаписывал. Проверьте их перед новым расчётом. "
+                "Полный список в журнале stock_conflicts.\n" + "\n".join(examples))
         if verification:
             await query.message.answer(
                 f"Проверка WB: подтверждено {verification.get('confirmed', 0)}; "

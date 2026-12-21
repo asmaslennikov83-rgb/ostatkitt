@@ -392,16 +392,35 @@ class StockManager:
                             record['verification_status'][key][str(chrt)] = 'unavailable'
                     record['verification_attempts'].setdefault(key, []).append(attempt)
                     _save(self._record_path(ident), record)
-                # Abort entire operation if WB has changed since preview.
+                distribution = preview['kind'] == 'distribution'
+                conflicts = record['stock_conflicts'] = {}
+
+                def check_drift(key, requested, actual, stage):
+                    if set(actual) != set(requested):
+                        raise StockOperationError('WB вернул неполные данные об остатках')
+                    for chrt in requested:
+                        if actual[chrt] == before[key][chrt]:
+                            continue
+                        if not distribution:
+                            raise StockOperationError(
+                                f'Остатки склада {preview["labels"][key]} изменились. Повторите сравнение.')
+                        if targets[key][chrt] == before[key][chrt]:
+                            continue
+                        cab = key.split(':')[0]
+                        conflicts.setdefault(key, {})[str(chrt)] = {
+                            'sku': preview['skus'].get(cab, {}).get(str(chrt)),
+                            'before': before[key][chrt], 'observed': actual[chrt],
+                            'target': targets[key][chrt], 'stage': stage, 'checked_at': utcnow()}
+
                 try:
                     for key, expected in before.items():
                         cab, warehouse = key.split(':')
+                        if distribution:
+                            expected = {i: n for i, n in expected.items() if targets[key][i] != n}
+                            if not expected:
+                                continue
                         actual = await clients[cab].get_fbs_stocks(int(warehouse), expected)
-                        if actual != expected:
-                            raise StockOperationError(
-                                f'Остатки склада {preview["labels"][key]} изменились после сравнения. '
-                                'Ни один PUT не выполнен. Повторите предпросмотр.'
-                            )
+                        check_drift(key, expected, actual, 'preflight')
                 except Exception as exc:
                     record['status'] = 'aborted'
                     record['errors']['preflight'] = str(exc)
@@ -414,6 +433,9 @@ class StockManager:
                     record['after'][key] = {}
                     record['applied'][key] = []
                     record['verification_status'][key] = {str(chrt): 'not_sent' for chrt in changed}
+                    for chrt in conflicts.get(key, {}):
+                        record['verification_status'][key][chrt] = 'conflict'
+                        changed.pop(int(chrt))
                     pending[key] = {}
                     _save(self._record_path(ident), record)
                     for chunk in _chunks(changed):
@@ -423,8 +445,15 @@ class StockManager:
                                 raise StockOperationError('Исключения изменились во время загрузки')
                             # One more check before each PUT, to catch concurrent WB changes.
                             actual = await clients[cab].get_fbs_stocks(int(warehouse), chunk)
-                            if any(actual[chrt] != before[key][chrt] for chrt in chunk):
-                                raise StockOperationError('WB изменил остатки во время загрузки')
+                            check_drift(key, chunk, actual, 'before_put')
+                            if key in conflicts:
+                                for chrt in list(chunk):
+                                    if str(chrt) in conflicts[key]:
+                                        record['verification_status'][key][str(chrt)] = 'conflict'
+                                        del chunk[chrt]
+                                _save(self._record_path(ident), record)
+                                if not chunk:
+                                    continue
                             sent_or_uncertain = True
                             await clients[cab].put_fbs_stocks(int(warehouse), chunk)
                         except Exception as exc:
