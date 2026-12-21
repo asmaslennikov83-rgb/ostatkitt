@@ -11,6 +11,7 @@ from pathlib import Path
 import aiohttp
 
 from .config import Settings
+from . import stock_trends
 from .diagnostics import calculation_metadata, freeze_file, serialize_catalog, sku_diagnostics, write_archive_manifest
 from .distributor import distribute_barcode
 from .excel_io import build_summary, read_input_with_controls, write_warehouse_files
@@ -388,6 +389,11 @@ class DistributionService:
             tuple(c.seller_id for c in self.settings.cabinets),
         )
 
+        now = stock_trends.stamp(started_at)
+        cabinet_labels = {c.key: c.name for c in self.settings.cabinets}
+        previous, recent, warning = await asyncio.to_thread(
+            stock_trends.history, self.settings.base_dir, cabinet_labels, now)
+        events, notices = {}, []
         connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
         async with aiohttp.ClientSession(connector=connector) as session:
             clients = [WBClient(c, session) for c in self.settings.cabinets]
@@ -399,6 +405,9 @@ class DistributionService:
                 )
                 for client in clients
             ])
+
+            if recent:
+                events, notices = await stock_trends.sellouts(recent, clients, results, now)
 
         warehouses: list[Warehouse] = []
         variants_by_cabinet: dict[str, dict[str, ProductVariant]] = {}
@@ -743,7 +752,17 @@ class DistributionService:
             line.source_qty = original_qty
             single_lines.append(line)
 
+        additions = stock_trends.augment(single_lines, kit_lines, kit_report, component_consumed, events) if events else []
         lines = single_lines + kit_lines
+        totals = {cab: Counter() for cab in cabinet_labels}
+        for line in lines:
+            for (cab, wh), qty in line.allocations.items():
+                if qty:
+                    variant = variants_by_cabinet[cab][line.barcode]
+                    totals[cab][str(variant.chrt_id)] += qty
+        comparison = stock_trends.comparison(previous, totals, cabinet_labels)
+        if warning:
+            notices.append(warning)
 
         all_barcodes_by_cabinet, output_barcode_by_cabinet = _build_output_sku_maps(
             actual_by_cabinet=actual_variants_by_cabinet,
@@ -773,6 +792,10 @@ class DistributionService:
         )
 
         report = {
+            "stock_comparison": comparison,
+            "sellout_history": {f'{c}:{w}:{i}': event for (c,w,i),event in events.items()},
+            "sellout_additions": additions,
+            "trend_warnings": notices,
             "input_lines": summary.input_lines,
             "input_units": summary.input_units,
             "allocated_physical_units": summary.allocated_units,
@@ -819,6 +842,9 @@ class DistributionService:
             raw_actual_variants_by_cabinet,
         )
         snapshot = {
+            'sellout_history': report['sellout_history'],
+            'sellout_additions': additions,
+            'stock_comparison': comparison,
             'calculation': metadata,
             'cabinets': [{'key': cabinet.key, 'name': cabinet.name, 'seller_id': cabinet.seller_id}
                          for cabinet in self.settings.cabinets],

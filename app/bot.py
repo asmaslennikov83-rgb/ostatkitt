@@ -16,6 +16,7 @@ from .price_compare import build_price_comparison
 from .wb_api import WBApiError
 from .stock_ops import StockManager, StockOperationError
 from .version import APP_VERSION
+from .stock_trends import verified_comparison
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -419,6 +420,16 @@ async def document_handler(message: Message, bot: Bot):
             )
             await status.edit_text(text)
 
+            report = result.get('report', {})
+            if report.get('stock_comparison'):
+                additions = report['sellout_additions']
+                note = ("📊 Прошлая загрузка → текущий план\n" + report['stock_comparison']
+                        + f"\nЗа 3 дня обнаружено обнулений по позициям: {len(report['sellout_history'])}."
+                        + f" Прибавка: +{sum(x['added'] for x in additions)} шт. на {len(additions)} позициях.")
+                if report['trend_warnings']:
+                    note += "\n⚠️ " + " ".join(report['trend_warnings'][:3])
+                await message.answer(note)
+
             if summary.not_found_barcodes:
                 chunks = [summary.not_found_barcodes[i:i + 40] for i in range(0, len(summary.not_found_barcodes), 40)]
                 for chunk in chunks:
@@ -766,6 +777,12 @@ async def execute_stock_upload(query: CallbackQuery, ident: str, status):
                 f"Ошибок: {sum(len(v) if isinstance(v, list) else 1 for v in record['errors'].values())}\n"
                 "Резервная копия и журнал сохранены в data/stock_operations/records.")
         await status.edit_text(text)
+        if record.get('kind') == 'distribution' and record['status'] == 'verified':
+            try:
+                totals = await asyncio.to_thread(verified_comparison, settings, record)
+                await query.message.answer("📊 Итог загрузки WB по сравнению с прошлой датой\n" + totals)
+            except Exception:
+                logger.exception("Could not display stock comparison")
         verification = record.get('verification_summary', {})
         skipped = verification.get('conflict', 0)
         if skipped:
