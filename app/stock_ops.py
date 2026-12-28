@@ -1,7 +1,8 @@
 """Audited, opt-in WB FBS stock updates, emergency zeroing and guarded rollback.
 
 No API mutation occurs in preview(). Every mutation requires a fresh preview,
-admin confirmation and a fresh compare-and-swap check immediately before PUT.
+admin confirmation and a fresh stock read before PUT. Full stop deliberately
+uses the current quantity instead of rejecting an intervening order.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import aiohttp
 from openpyxl import Workbook, load_workbook
 
 from .config import Settings
+from .full_stop import shutdown
 from .excel_io import safe_filename
 from .exclusions import read_exclusions
 from .wb_api import WBClient, WBApiError
@@ -169,7 +171,7 @@ class StockManager:
         by_sku: dict[str, int | None] = {}
         by_id: dict[int, str] = {}
         for chrt, variant in by_chrt.items():
-            by_id[int(chrt)] = variant.skus[0]
+            by_id[int(chrt)] = next(iter(variant.skus), '')
             for sku in variant.skus:
                 if sku in by_sku and by_sku[sku] != int(chrt):
                     by_sku[sku] = None  # fail closed for ambiguous SKU
@@ -182,7 +184,9 @@ class StockManager:
         self._require_admin(actor)
         if self.lock.locked():
             raise StockOperationError("Идёт загрузка на WB. Дождитесь завершения")
-        if kind not in {'distribution', 'zero', 'rollback'}:
+        if kind == 'stop' and (keys != {'cabinet_1','cabinet_2'} or warehouse_keys is not None):
+            raise StockOperationError('Полная остановка доступна только для обоих кабинетов целиком')
+        if kind not in {'distribution', 'zero', 'stop', 'rollback'}:
             raise StockOperationError('Неизвестный тип операции')
         if kind == 'distribution' and not files:
             raise StockOperationError('Нет файлов распределения')
@@ -200,6 +204,8 @@ class StockManager:
             catalogs = {}
             for cab in cabinets:
                 client = clients[cab.key]
+                if kind == 'stop':
+                    client.full_stop = True
                 whs = await client.get_warehouses()
                 if not whs:
                     raise StockOperationError(f'Нет доступных FBS-складов: {cab.name}')
@@ -217,7 +223,7 @@ class StockManager:
                 warehouses = {key: value for key, value in warehouses.items() if key in warehouse_keys}
             if kind == 'distribution':
                 targets, labels = load_distribution_targets(files or [], warehouses, catalogs)
-            elif kind == 'zero':
+            elif kind in {'zero', 'stop'}:
                 # The API does not list all warehouse chrtIDs without a catalog.
                 # We query all current active catalog variants for each warehouse.
                 for key, wh in warehouses.items():
@@ -226,7 +232,7 @@ class StockManager:
                     targets[key] = {chrt: 0 for chrt in skus[cab_key]}
             else:
                 record = _load(self._record_path(source_id or ''))
-                if record.get('kind') not in {'distribution', 'zero'} or record.get('rolled_back_at'):
+                if record.get('kind') not in {'distribution', 'zero', 'stop'} or record.get('rolled_back_at'):
                     raise StockOperationError('Эту операцию нельзя откатить')
                 if record.get('status') not in {'verified', 'partial'}:
                     raise StockOperationError('Нет подтверждённых обновлений для отката')
@@ -245,13 +251,16 @@ class StockManager:
                 if not targets:
                     raise StockOperationError('Нет подтверждённых позиций для выбранных кабинетов')
             excluded_positions = []
+            restore_stop = kind == 'rollback' and record['kind'] == 'stop'
+            if restore_stop and record['exclusions'] != {k: sorted(v) for k,v in exclusions.items()}:
+                raise StockOperationError('После полной остановки изменены исключения. Проверьте их перед восстановлением.')
             for key, rows in targets.items():
                 for chrt in list(rows):
-                    if chrt in protected[key.split(':', 1)[0]]:
+                    if kind != 'stop' and not restore_stop and chrt in protected[key.split(':', 1)[0]]:
                         excluded_positions.append(f'{key}:{chrt}')
                         del rows[chrt]
             before: dict[str, dict[int, int]] = {}
-            if kind == 'zero':
+            if kind in {'zero', 'stop'}:
                 # Read every known active variant. Zero only the nonzero ones.
                 for key, target in targets.items():
                     cab, warehouse = key.split(':')
@@ -279,6 +288,7 @@ class StockManager:
                 'labels': labels, 'skus': {cab: {str(c): sku for c, sku in mapping.items()}
                                           for cab, mapping in skus.items()},
                 'source_id': source_id, 'conflicts': conflicts,
+                'restore_stop': restore_stop,
                 'excluded_positions': excluded_positions,
                 'exclusions': {key: sorted(value) for key, value in exclusions.items()},
                 'summary': compare({key: {str(c): q for c, q in rows.items()} for key, rows in before.items()},
@@ -315,7 +325,7 @@ class StockManager:
 
     def latest_rollback_source(self) -> dict | None:
         for item in self.list_records(None):
-            if item.get('kind') in {'distribution', 'zero'} and any(item.get('applied', {}).values()) and not item.get('rolled_back_at'):
+            if item.get('kind') in {'distribution', 'zero', 'stop'} and any(item.get('applied', {}).values()) and not item.get('rolled_back_at'):
                 return item
         return None
 
@@ -347,7 +357,7 @@ class StockManager:
                 raise StockOperationError('Исключения изменились. Повторите сравнение с WB')
             if self._record_path(ident).exists():
                 raise StockOperationError('Эта операция уже запускалась')
-            if preview["kind"] == "zero" and (actor, ident) not in self.zero_authorized:
+            if preview["kind"] in {"zero","stop"} and (actor, ident) not in self.zero_authorized:
                 raise StockOperationError("Аварийное обнуление не подтверждено словом ОБНУЛИТЬ")
             targets = {key: {int(chrt): int(q) for chrt, q in rows.items()}
                        for key, rows in preview['targets'].items()}
@@ -368,6 +378,10 @@ class StockManager:
             async with aiohttp.ClientSession() as session:
                 clients = {cab.key: WBClient(cab, session)
                            for cab in self._cabinets(set(preview['cabinets']))}
+                if preview['kind'] == 'stop':
+                    self.zero_authorized.discard((actor, ident))
+                    self.active_previews.pop(actor, None)
+                    return await shutdown(record, clients, lambda: _save(self._record_path(ident), record))
                 pending = {}
 
                 async def verify(key, chunk):

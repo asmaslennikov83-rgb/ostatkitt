@@ -16,6 +16,7 @@ from .price_compare import build_price_comparison
 from .wb_api import WBApiError
 from .stock_ops import StockManager, StockOperationError
 from .version import APP_VERSION
+from .full_stop import report as full_stop_report
 from .stock_trends import verified_comparison
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -73,6 +74,7 @@ def admin_keyboard(kind: str):
         [InlineKeyboardButton(text="Отмена", callback_data="stock:cancel")],
     ]
     if kind == 'zero':
+        rows.insert(0, [InlineKeyboardButton(text='🛑 Полная остановка FBS · включая исключения', callback_data='stock:scope:stop:both')])
         rows.insert(-1, [InlineKeyboardButton(text='Выбрать склады', callback_data='stock:warehouses')])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -542,7 +544,7 @@ async def stock_history(message: Message):
         await message.answer("История загрузок пока пуста.")
         return
     lines = ["📂 Последние операции с остатками WB:"]
-    kind_names = {"distribution": "Загрузка", "zero": "Обнуление", "rollback": "Откат"}
+    kind_names = {"distribution": "Загрузка", "zero": "Обнуление", "stop": "Полная остановка FBS", "rollback": "Откат"}
     for item in records:
         lines.append(f"{item['created_at'][:19]} — {kind_names.get(item['kind'], item['kind'])}, "
                      f"{item.get('status', '?')}, подтверждено: {item.get('verified_count', 0)}. "
@@ -570,6 +572,8 @@ async def rollback_menu(message: Message):
     await message.answer(
         f"↩️ Последнее обновление: {source['created_at'][:19]} UTC, "
         f"тип: {source['kind']}.\n"
+        + ("⚠️ Восстановление включает исключённые ШК. Сверьте наличие перед подтверждением.\n"
+           if source['kind'] == 'stop' else "") +
         "Восстановим только реально изменённые ботом позиции, которые с тех пор не изменились на WB. "
         "При изменениях из-за заказов эти позиции будут пропущены.",
         reply_markup=admin_keyboard("rollback"),
@@ -585,6 +589,9 @@ async def zero_menu(message: Message):
         return
     await message.answer(
         "🛑 АВАРИЙНОЕ ОБНУЛЕНИЕ FBS\n\n"
+        "Полная остановка — оба кабинета, все склады FBS, ВКЛЮЧАЯ исключения. "
+        "Повторные проверки и обнуление через 30 и 60 секунд.\n"
+        "Остальные кнопки сохраняют исключения.\n\n"
         "Будут обнулены ненулевые остатки всех доступных вариантов АКТИВНОГО каталога "
         "на выбранных складах, включая товары вне последнего Excel. "
         "FBO не затрагивается.\n\n"
@@ -597,9 +604,13 @@ async def zero_menu(message: Message):
 
 def _preview_text(data: dict) -> str:
     summary = data['summary']
-    label = {'distribution': 'Загрузка на WB', 'zero': 'Аварийное обнуление',
+    label = {'distribution': 'Загрузка на WB', 'zero': 'Аварийное обнуление', 'stop': 'Полная остановка FBS',
              'rollback': 'Восстановление из резервной копии'}[data['kind']]
     warning = ""
+    if data['kind'] == 'stop':
+        warning = "🛑 Оба кабинета, все склады FBS, включая исключения и новые остатки при повторных проверках.\n"
+    if data.get('restore_stop'):
+        warning = "⚠️ Восстановление включает исключённые ШК. Проверьте количества.\n"
     if data['kind'] == 'distribution':
         changes = summary.get('changed', 0)
         zeroed = summary.get('zeroed', 0)
@@ -630,7 +641,7 @@ async def stock_scope(query: CallbackQuery):
         await query.answer("Некорректный запрос", show_alert=True)
         return
     _, _, kind, scope = parts
-    if kind not in {"distribution", "zero", "rollback"} or scope not in {"both", "cabinet_1", "cabinet_2", "selected"} or (scope == 'selected' and kind != 'zero'):
+    if kind not in {"distribution", "zero", "rollback", "stop"} or scope not in {"both", "cabinet_1", "cabinet_2", "selected"} or (scope == 'selected' and kind != 'zero') or (kind == 'stop' and scope != 'both'):
         await query.answer("Некорректный запрос", show_alert=True)
         return
     await query.answer()
@@ -660,7 +671,7 @@ async def stock_scope(query: CallbackQuery):
         await status.edit_text(_preview_text(data))
         await query.message.answer_document(FSInputFile(stock_manager.preview_report(data)),
                                             caption="Сравнение остатков: было на WB → станет")
-        if data['summary'].get('changed', 0) == 0:
+        if data['summary'].get('changed', 0) == 0 and kind != 'stop':
             await query.message.answer("Изменений нет. Отправка на WB не требуется.")
             return
         await query.message.answer(
@@ -713,7 +724,7 @@ async def stock_confirm(query: CallbackQuery):
     except StockOperationError as exc:
         await query.message.answer(f"❌ {exc}")
         return
-    if data['kind'] == 'zero':
+    if data['kind'] in {'zero', 'stop'}:
         user_modes[user_id] = f"zero_confirm:{data['id']}"
         await query.message.answer(
             "🛑 Для подтверждения аварийного обнуления отправьте отдельным сообщением точное слово ОБНУЛИТЬ. "
@@ -741,14 +752,16 @@ async def zero_phrase(message: Message):
     ident = mode.split(':', 1)[1]
     try:
         data = stock_manager.get_preview(ident, message.from_user.id)
-        if data['kind'] != 'zero':
+        if data['kind'] not in {'zero', 'stop'}:
             raise StockOperationError('Некорректная операция')
     except StockOperationError as exc:
         await message.answer(f"❌ {exc}")
         return
     stock_manager.zero_authorized.add((message.from_user.id, ident))
     await message.answer(
-        "🛑 ПОСЛЕДНЕЕ ПОДТВЕРЖДЕНИЕ: отправить нули на WB?",
+        ("🛑 Полностью остановить FBS в ОБОИХ кабинетах, включая исключённые ШК? "
+         "Бот повторит обнуление через 30 и 60 секунд после первого прохода."
+         if data['kind'] == 'stop' else "🛑 ПОСЛЕДНЕЕ ПОДТВЕРЖДЕНИЕ: отправить нули на WB?"),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🛑 ДА, ОБНУЛИТЬ", callback_data=f"stock:execute:{ident}")],
             [InlineKeyboardButton(text="Отмена", callback_data="stock:cancel")],
@@ -777,6 +790,10 @@ async def execute_stock_upload(query: CallbackQuery, ident: str, status):
                 f"Ошибок: {sum(len(v) if isinstance(v, list) else 1 for v in record['errors'].values())}\n"
                 "Резервная копия и журнал сохранены в data/stock_operations/records.")
         await status.edit_text(text)
+        if record.get('kind') == 'stop':
+            details = full_stop_report(record)
+            for start in range(0, len(details), 3500):
+                await query.message.answer(details[start:start+3500])
         if record.get('kind') == 'distribution' and record['status'] == 'verified':
             try:
                 totals = await asyncio.to_thread(verified_comparison, settings, record)

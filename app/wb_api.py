@@ -20,6 +20,7 @@ class WBApiError(RuntimeError):
 
 
 class WBClient:
+    full_stop = False
     def __init__(self, cabinet: CabinetConfig, session: aiohttp.ClientSession):
         self.cabinet = cabinet
         self.session = session
@@ -61,6 +62,8 @@ class WBClient:
         for wh in data or []:
             # deliveryType=1 — FBS в текущей документации. Если поле отсутствует, склад не отбрасываем.
             delivery_type = wh.get("deliveryType")
+            if self.full_stop and delivery_type is None and not wh.get("isDeleting"):
+                raise WBApiError("Не удалось определить тип склада. Проверьте FBS в кабинете WB.")
             if delivery_type not in (None, 1, "1", "fbs", "FBS"):
                 continue
             if wh.get("isDeleting") is True:
@@ -105,6 +108,7 @@ class WBClient:
         by_barcode: dict[str, ProductVariant] = {}
         by_chrt: dict[int, ProductVariant] = {}
         cursor: dict = {"limit": 100}
+        seen_pages = set()
 
         while True:
             payload = {
@@ -115,13 +119,18 @@ class WBClient:
                 }
             }
             data = await self._request("POST", f"{CONTENT_BASE}/content/v2/get/cards/list", json=payload)
+            if self.full_stop and (not isinstance(data, dict) or not isinstance(data.get('cards'), list)
+                                   or 'total' not in (data.get('cursor') or {})):
+                raise WBApiError("Неполный ответ каталога WB")
             cards = (data or {}).get("cards", [])
             for card in cards:
                 nm_id = int(card.get("nmID") or 0)
                 for size in card.get("sizes", []) or []:
                     chrt_id = int(size.get("chrtID") or 0)
                     skus = tuple(str(x).strip() for x in (size.get("skus") or []) if str(x).strip())
-                    if not chrt_id or not skus:
+                    if self.full_stop and not chrt_id:
+                        raise WBApiError("WB вернул размер без chrtID")
+                    if not chrt_id or (not skus and not self.full_stop):
                         continue
                     variant = ProductVariant(self.cabinet.key, chrt_id, nm_id, skus)
                     by_chrt[chrt_id] = variant
@@ -135,7 +144,13 @@ class WBClient:
             updated_at = cur.get("updatedAt")
             nm_id = cur.get("nmID")
             if not updated_at or not nm_id:
+                if self.full_stop:
+                    raise WBApiError("Не удалось прочитать весь каталог WB")
                 break
+            if self.full_stop:
+                if (updated_at, nm_id) in seen_pages:
+                    raise WBApiError("WB вернул повторную страницу каталога")
+                seen_pages.add((updated_at, nm_id))
             cursor = {"limit": 100, "updatedAt": updated_at, "nmID": nm_id}
 
         return by_barcode, by_chrt
